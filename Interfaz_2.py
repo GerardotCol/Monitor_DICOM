@@ -3,6 +3,9 @@ import threading
 import time
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from collections import defaultdict, deque
 #from plyer import notification
 
 # Try to import helper functions from Un_ping.py
@@ -28,6 +31,7 @@ class StatusGUI(tk.Tk):
         self._monitoring = False
         self._items = {}  # map (name,ip) -> tree item id
         self._host_status = {}  # map (name,ip) -> last status for change detection
+        self._connection_history = defaultdict(lambda: deque(maxlen=20))  # Almacenar últimas 20 conexiones por host
 
         # Top controls
         top = ttk.Frame(self)
@@ -48,6 +52,7 @@ class StatusGUI(tk.Tk):
 
         ttk.Button(top, text="Ping seleccionados", command=self.ping_selected).pack(side="right", padx=2)
         ttk.Button(top, text="Ping todos", command=self.ping_all).pack(side="right", padx=2)
+        ttk.Button(top, text="Ver historial", command=self.show_history_chart).pack(side="right", padx=2)
 
         # Treeview for status
         cols = ("name", "ip", "status", "last_checked", "loss_pct", "rtt_ms")
@@ -192,13 +197,16 @@ class StatusGUI(tk.Tk):
         prev_status = self._host_status.get(key)
         self._host_status[key] = status
         
+        # Guardar en historial de conexiones
+        self._connection_history[key].append(status)
+        
         # Send notification if status changed to DOWN
-        if status == "DOWN" and prev_status != "DOWN":
-            notification.notify(
-                title="Host DOWN - Monitor de hosts",
-                message=f"{name} ({ip}) is DOWN",
-                timeout=10
-            )
+        # if status == "DOWN" and prev_status != "DOWN":
+        #     notification.notify(
+        #         title="Host DOWN - Monitor de hosts",
+        #         message=f"{name} ({ip}) is DOWN",
+        #         timeout=10
+        #     )
         
         if not item:
             # New host — insert with tag (for colored status)
@@ -253,6 +261,66 @@ class StatusGUI(tk.Tk):
     def log_line(self, msg):
         ts = time.strftime("%Y-%m-%d %H:%M:%S")
         self.after(0, self._append_log, f"[{ts}] {msg}")
+
+    # Función para mostrar gráfica horizontal con el historial de conexiones
+    def show_history_chart(self):
+        if not self._connection_history or all(len(h) == 0 for h in self._connection_history.values()):
+            messagebox.showinfo("Info", "No hay datos de historial. Ejecute pings primero.")
+            return
+        
+        # Crear ventana nueva
+        window = tk.Toplevel(self)
+        window.title("Historial de conexiones")
+        window.geometry("1000x500")
+        
+        # Crear figura de matplotlib
+        fig, ax = plt.subplots(figsize=(10, 5), dpi=100)
+        
+        # Preparar datos para la gráfica
+        hosts_names = []
+        y_pos = 0
+        
+        for (name, ip), history in sorted(self._connection_history.items()):
+            if len(history) == 0:
+                continue
+            
+            host_label = f"{name} ({ip})"
+            hosts_names.append(host_label)
+            
+            # Crear barras coloreadas para cada conexión en el historial
+            for i, status in enumerate(history):
+                color = 'green' if status == 'UP' else 'red' if status == 'DOWN' else 'orange'
+                ax.barh(y_pos, 1, left=i, height=0.8, color=color, edgecolor='black', linewidth=0.5)
+            
+            # Agregar etiqueta del host
+            ax.text(-0.5, y_pos, host_label, va='center', ha='right', fontsize=9)
+            y_pos += 1
+        
+        # Configurar ejes
+        ax.set_ylim(-0.5, y_pos - 0.5)
+        ax.set_xlim(-1, 20)
+        ax.set_xlabel('Último ping →', fontsize=10)
+        ax.set_xticks(range(0, 21, 5))
+        ax.set_yticks([])
+        ax.invert_yaxis()
+        ax.set_title('Historial de últimas 20 conexiones\n(Verde=UP, Rojo=DOWN, Naranja=DEGRADED)', fontsize=12, fontweight='bold')
+        ax.grid(axis='x', alpha=0.3)
+        
+        # Incrustar la figura en tkinter
+        canvas = FigureCanvasTkAgg(fig, master=window)
+        canvas.draw()
+        canvas.get_tk_widget().pack(fill="both", expand=True, padx=10, pady=10)
+        
+        # Agregar leyenda
+        from matplotlib.patches import Patch
+        legend_elements = [
+            Patch(facecolor='green', edgecolor='black', label='UP (Conectado)'),
+            Patch(facecolor='red', edgecolor='black', label='DOWN (Desconectado)'),
+            Patch(facecolor='orange', edgecolor='black', label='DEGRADED (Degradado)')
+        ]
+        ax.legend(handles=legend_elements, loc='lower right', fontsize=9)
+        
+        fig.tight_layout()
 
     # Función para agregar texto al widget de log, asegurando que se ejecute en el hilo de la interfaz y que el widget se mantenga en modo "disabled" para evitar edición por parte del usuario
     def _append_log(self, msg):
