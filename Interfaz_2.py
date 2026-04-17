@@ -1,0 +1,266 @@
+import os
+import threading
+import time
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+#from plyer import notification
+
+# Try to import helper functions from Un_ping.py
+try:
+    from Un_ping import load_hosts_from_csv, ping_host_capture, append_result_to_csv
+except Exception as e:
+    load_hosts_from_csv = ping_host_capture = append_result_to_csv = None
+    IMPORT_ERROR = e
+else:
+    IMPORT_ERROR = None
+
+DEFAULT_HOSTS = os.path.join(os.path.dirname(__file__), "hosts.csv")
+DEFAULT_RESULTS = os.path.join(os.path.dirname(__file__), "ping_results.csv")
+
+class StatusGUI(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Monitor de hosts - Un_ping")
+        self.geometry("900x520")
+        self.hosts_csv = DEFAULT_HOSTS
+        self.results_csv = DEFAULT_RESULTS
+        self._stop = threading.Event()
+        self._monitoring = False
+        self._items = {}  # map (name,ip) -> tree item id
+        self._host_status = {}  # map (name,ip) -> last status for change detection
+
+        # Top controls
+        top = ttk.Frame(self)
+        top.pack(fill="x", padx=6, pady=6)
+
+        ttk.Label(top, text="Hosts:").pack(side="left")
+        self.hosts_lbl = ttk.Label(top, text=os.path.basename(self.hosts_csv))
+        self.hosts_lbl.pack(side="left", padx=(4,10))
+        ttk.Button(top, text="Abrir CSV...", command=self.choose_hosts).pack(side="left", padx=2)
+        ttk.Button(top, text="Cargar hosts", command=self.load_hosts).pack(side="left", padx=2)
+
+        ttk.Label(top, text="Intervalo (min):").pack(side="left", padx=(10,2))
+        self.interval_var = tk.IntVar(value=10)
+        ttk.Entry(top, width=5, textvariable=self.interval_var).pack(side="left")
+
+        self.btn_monitor = ttk.Button(top, text="Iniciar monitor", command=self.toggle_monitor)
+        self.btn_monitor.pack(side="left", padx=(10,2))
+
+        ttk.Button(top, text="Ping seleccionados", command=self.ping_selected).pack(side="right", padx=2)
+        ttk.Button(top, text="Ping todos", command=self.ping_all).pack(side="right", padx=2)
+
+        # Treeview for status
+        cols = ("name", "ip", "status", "last_checked", "loss_pct", "rtt_ms")
+        self.tree = ttk.Treeview(self, columns=cols, show="headings")
+        self.tree.pack(fill="both", expand=True, padx=6, pady=(0,6))
+        headings = {
+            "name": "Nombre",
+            "ip": "IP/Host",
+            "status": "Estado",
+            "last_checked": "Última verificación",
+            "loss_pct": "Pérdida (%)",
+            "rtt_ms": "RTT avg (ms)",
+        }
+        for c in cols:
+            self.tree.heading(c, text=headings[c])
+            width = 200 if c in ("name", "ip") else 120
+            self.tree.column(c, width=width, anchor="w")
+
+        # Conditional formatting: tags for status coloring
+        # UP -> green, DOWN -> red, DEGRADED -> orange, default/unknown -> black
+        self.tree.tag_configure("UP", foreground="green")
+        self.tree.tag_configure("DOWN", foreground="red")
+        self.tree.tag_configure("DEGRADED", foreground="orange")
+        self.tree.tag_configure("UNKNOWN", foreground="black")
+
+        # Bottom log
+        bottom = ttk.Frame(self)
+        bottom.pack(fill="x", padx=6, pady=(0,6))
+        ttk.Label(bottom, text="Log:").pack(anchor="w")
+        self.log = tk.Text(bottom, height=6, state="disabled", wrap="word")
+        self.log.pack(fill="x")
+
+        if IMPORT_ERROR:
+            messagebox.showerror("Import error", f"No se pudo importar Un_ping.py:\n{IMPORT_ERROR}")
+        else:
+            self.load_hosts()
+
+    # Funciones para elegir CSV, cargar hosts, iniciar pings, actualizar GUI y log
+    def choose_hosts(self):
+        p = filedialog.askopenfilename(title="Seleccionar hosts CSV", filetypes=[("CSV","*.csv"),("All","*.*")])
+        if p:
+            self.hosts_csv = p
+            self.hosts_lbl.config(text=os.path.basename(p))
+            self.load_hosts()
+
+    # Carga hosts desde CSV usando la función importada, y los muestra en el treeview
+    def load_hosts(self):
+        if not load_hosts_from_csv:
+            self.log_line("Función load_hosts_from_csv no disponible.")
+            return
+        try:
+            hosts = load_hosts_from_csv(self.hosts_csv)
+        except Exception as e:
+            messagebox.showerror("Error", f"No se pudo cargar hosts:\n{e}")
+            hosts = {}
+        self.tree.delete(*self.tree.get_children())
+        self._items.clear()
+        for name, ip in hosts.items():
+            item = self.tree.insert("", "end", values=(name, ip, "—", "—", "", ""))
+            self._items[(name, ip)] = item
+        self.log_line(f"Hosts cargados: {len(self._items)}")
+
+    # Función para hacer ping a todos o seleccionados, usando ping_host_capture importada, y luego guardar resultados con append_result_to_csv
+    def ping_all(self):
+        targets = list(self._items.keys())
+        if not targets:
+            messagebox.showinfo("Info", "No hay hosts cargados.")
+            return
+        self._start_thread(targets)
+
+    # Función para hacer ping a los hosts seleccionados en el treeview
+    def ping_selected(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("Info", "Seleccione al menos un host.")
+            return
+        targets = []
+        for item in sel:
+            vals = self.tree.item(item, "values")
+            if len(vals) >= 2:
+                targets.append((vals[0], vals[1]))
+        if targets:
+            self._start_thread(targets)
+
+    # Función para iniciar un hilo que ejecute los pings a los hosts dados, y luego actualice la GUI y guarde resultados en CSV
+    def _start_thread(self, targets):
+        
+        
+        ### append_result_to_csv 
+        if not ping_host_capture or not append_result_to_csv:
+            self.log_line("Funciones de ping/CSV no disponibles.")
+            return
+        self._stop.clear()
+        t = threading.Thread(target=self._run_pings_once, args=(targets,), daemon=True)
+        t.start()
+
+    # Función que ejecuta los pings a los hosts dados, actualiza la GUI con resultados y guarda en CSV. Corre en un hilo separado para no bloquear la interfaz.
+    def _run_pings_once(self, targets):
+        for name, ip in targets:
+            if self._stop.is_set():
+                break
+            self.log_line(f"Pinging {name} ({ip}) …")
+            try:
+                res = ping_host_capture(ip, count=2)
+            except Exception as e:
+                self.log_line(f"Error ping {ip}: {e}")
+                res = {"timestamp": "", "host": ip, "returncode": 1}
+            self._apply_result(name, ip, res)
+            # save to results CSV
+            try:
+                res["host_name"] = name
+                res["host"] = f"{name} ({ip})"
+                append_result_to_csv(res, self.results_csv)
+            except Exception as e:
+                self.log_line(f"Error guardando CSV: {e}")
+
+        self.log_line("Operación de ping finalizada.")
+
+    # Función para interpretar el resultado del ping y actualizar la fila correspondiente en el treeview con el estado, timestamp, pérdida y RTT. Corre en el hilo de la interfaz usando after para evitar problemas de concurrencia.
+    def _apply_result(self, name, ip, res):
+        # Determine status string from result fields
+        rc = res.get("returncode", 1)
+        loss = res.get("packet_loss_percent")
+        rtt = res.get("rtt_avg_ms")
+        ts = res.get("timestamp") or time.strftime("%Y-%m-%d %H:%M:%S")
+        if rc == 0 and (loss is None or loss == 0):
+            status = "UP"
+        elif rc == 0 and (loss and loss > 0):
+            status = "DEGRADED"
+        else:
+            status = "DOWN"
+        # Update treeview in main thread
+        self.after(0, self._update_row, name, ip, status, ts, loss, rtt)
+
+    # Función para actualizar o insertar una fila en el treeview con el estado del host, aplicando un tag para colorear el texto según el estado (UP=verde, DOWN=rojo, DEGRADED=naranja, UNKNOWN
+    def _update_row(self, name, ip, status, ts, loss, rtt):
+        key = (name, ip)
+        item = self._items.get(key)
+        tag = status if status in ("UP", "DOWN", "DEGRADED") else "UNKNOWN"
+        
+        # Get previous status to detect changes
+        prev_status = self._host_status.get(key)
+        self._host_status[key] = status
+        
+        # Send notification if status changed to DOWN
+        if status == "DOWN" and prev_status != "DOWN":
+            notification.notify(
+                title="Host DOWN - Monitor de hosts",
+                message=f"{name} ({ip}) is DOWN",
+                timeout=10
+            )
+        
+        if not item:
+            # New host — insert with tag (for colored status)
+            item = self.tree.insert("", "end",
+                                    values=(name, ip, status, ts, str(loss or ""), str(rtt or "")),
+                                    tags=(tag,))
+            self._items[key] = item
+        else:
+            # Update existing row and apply tag
+            self.tree.item(item, values=(name, ip, status, ts, str(loss or ""), str(rtt or "")),
+                           tags=(tag,))
+        self.log_line(f"{name} ({ip}) -> {status}  loss={loss} rtt={rtt}")
+
+    # Función para iniciar/detener el monitor automático, que ejecuta pings a intervalos regulares en un hilo separado
+    def toggle_monitor(self):
+        if self._monitoring:
+            # stop monitoring
+            self._monitoring = False
+            self._stop.set()
+            self.btn_monitor.config(text="Iniciar monitor")
+            self.log_line("Monitor detenido.")
+        else:
+            # start monitoring thread
+            try:
+                interval = max(1, int(self.interval_var.get()))
+            except Exception:
+                interval = 10
+                self.interval_var.set(interval)
+            self._monitoring = True
+            self._stop.clear()
+            self.btn_monitor.config(text="Detener monitor")
+            t = threading.Thread(target=self._monitor_loop, args=(interval,), daemon=True)
+            t.start()
+            self.log_line(f"Iniciando monitor (intervalo {interval}s)")
+    
+    # Función que corre en un hilo separado para ejecutar pings a todos los hosts a intervalos regulares, hasta que se indique que se detenga. Usa un bucle con sleep para esperar entre ejecuciones, y verifica periódicamente si se ha solicitado detener el monitor para salir rápidamente.
+    def _monitor_loop(self, interval):
+        while not self._stop.is_set():
+            targets = list(self._items.keys())
+            if targets:
+                self._run_pings_once(targets)
+            # sleep in small increments to be responsive to stop
+            for _ in range(int(interval)):
+                if self._stop.is_set():
+                    break
+                time.sleep(60)
+        # ensure button text updated in main thread
+        self.after(0, lambda: self.btn_monitor.config(text="Iniciar monitor"))
+        self._monitoring = False
+
+    # Función para agregar una línea al log con timestamp, ejecutada en el hilo de la interfaz usando after para evitar problemas de concurrencia
+    def log_line(self, msg):
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        self.after(0, self._append_log, f"[{ts}] {msg}")
+
+    # Función para agregar texto al widget de log, asegurando que se ejecute en el hilo de la interfaz y que el widget se mantenga en modo "disabled" para evitar edición por parte del usuario
+    def _append_log(self, msg):
+        self.log.configure(state="normal")
+        self.log.insert("end", msg + "\n")
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+if __name__ == "__main__":
+    app = StatusGUI()
+    app.mainloop()
