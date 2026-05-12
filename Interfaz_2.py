@@ -17,6 +17,15 @@ except Exception as e:
 else:
     IMPORT_ERROR = None
 
+# Try to import helper functions from Un_echo.py
+try:
+    from Un_echo import dicom_echo
+except Exception as e:
+    dicom_echo = None
+    IMPORT_ERROR_ECHO = e
+else:
+    IMPORT_ERROR_ECHO = None
+
 DEFAULT_HOSTS = os.path.join(os.path.dirname(__file__), "hosts.csv")
 DEFAULT_RESULTS = os.path.join(os.path.dirname(__file__), "ping_results.csv")
 
