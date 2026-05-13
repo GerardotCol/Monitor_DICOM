@@ -40,6 +40,7 @@ class StatusGUI(tk.Tk):
         self._monitoring = False
         self._items = {}  # map (name,ip) -> tree item id
         self._host_status = {}  # map (name,ip) -> last status for change detection
+        self._host_data = {}  # map (name,ip) -> {"ae_title": ..., "port": ...}
         self._connection_history = defaultdict(lambda: deque(maxlen=20))  # Almacenar últimas 20 conexiones por host
 
         # Top controls
@@ -64,20 +65,23 @@ class StatusGUI(tk.Tk):
         ttk.Button(top, text="Ver historial", command=self.show_history_chart).pack(side="right", padx=2)
 
         # Treeview for status
-        cols = ("name", "ip", "status", "last_checked", "loss_pct", "rtt_ms")
+        cols = ("name", "ip", "ae_title", "port", "status", "echo_status", "last_checked", "loss_pct", "rtt_ms")
         self.tree = ttk.Treeview(self, columns=cols, show="headings")
         self.tree.pack(fill="both", expand=True, padx=6, pady=(0,6))
         headings = {
             "name": "Nombre",
             "ip": "IP/Host",
+            "ae_title": "AE Title",
+            "port": "Puerto",
             "status": "Estado",
+            "echo_status": "Echo DICOM",
             "last_checked": "Última verificación",
             "loss_pct": "Pérdida (%)",
             "rtt_ms": "RTT avg (ms)",
         }
         for c in cols:
             self.tree.heading(c, text=headings[c])
-            width = 200 if c in ("name", "ip") else 120
+            width = 200 if c in ("name", "ip", "ae_title") else 120
             self.tree.column(c, width=width, anchor="w")
 
         # Conditional formatting: tags for status coloring
@@ -119,9 +123,14 @@ class StatusGUI(tk.Tk):
             hosts = {}
         self.tree.delete(*self.tree.get_children())
         self._items.clear()
-        for name, ip in hosts.items():
-            item = self.tree.insert("", "end", values=(name, ip, "—", "—", "", ""))
+        self._host_data.clear()
+        for name, host_data in hosts.items():
+            ip = host_data["ip"]
+            ae_title = host_data["ae_title"]
+            port = host_data["port"]
+            item = self.tree.insert("", "end", values=(name, ip, ae_title, port, "—", "", "—", "", ""))
             self._items[(name, ip)] = item
+            self._host_data[(name, ip)] = {"ae_title": ae_title, "port": port}
         self.log_line(f"Hosts cargados: {len(self._items)}")
 
     # Función para hacer ping a todos o seleccionados, usando ping_host_capture importada, y luego guardar resultados con append_result_to_csv
@@ -165,7 +174,14 @@ class StatusGUI(tk.Tk):
                 break
             self.log_line(f"Pinging {name} ({ip}) …")
             try:
-                res = ping_host_capture(ip, count=2)
+                # Get DICOM parameters if available
+                key = (name, ip)
+                host_data = self._host_data.get(key, {})
+                ae_title = host_data.get("ae_title")
+                port = host_data.get("port")
+                
+                # Call ping with optional DICOM parameters
+                res = ping_host_capture(ip, count=2, ae_title=ae_title, port=port)
             except Exception as e:
                 self.log_line(f"Error ping {ip}: {e}")
                 res = {"timestamp": "", "host": ip, "returncode": 1}
@@ -193,11 +209,17 @@ class StatusGUI(tk.Tk):
             status = "DEGRADED"
         else:
             status = "DOWN"
+        # Get ae_title and port
+        key = (name, ip)
+        host_data = self._host_data.get(key, {})
+        ae_title = host_data.get("ae_title", "")
+        port = host_data.get("port", "")
+        echo_status = res.get("dicom_echo_status", "")
         # Update treeview in main thread
-        self.after(0, self._update_row, name, ip, status, ts, loss, rtt)
+        self.after(0, self._update_row, name, ip, ae_title, port, status, echo_status, ts, loss, rtt)
 
     # Función para actualizar o insertar una fila en el treeview con el estado del host, aplicando un tag para colorear el texto según el estado (UP=verde, DOWN=rojo, DEGRADED=naranja, UNKNOWN
-    def _update_row(self, name, ip, status, ts, loss, rtt):
+    def _update_row(self, name, ip, ae_title, port, status, echo_status, ts, loss, rtt):
         key = (name, ip)
         item = self._items.get(key)
         tag = status if status in ("UP", "DOWN", "DEGRADED") else "UNKNOWN"
@@ -220,14 +242,14 @@ class StatusGUI(tk.Tk):
         if not item:
             # New host — insert with tag (for colored status)
             item = self.tree.insert("", "end",
-                                    values=(name, ip, status, ts, str(loss or ""), str(rtt or "")),
+                                    values=(name, ip, ae_title, port, status, echo_status, ts, str(loss or ""), str(rtt or "")),
                                     tags=(tag,))
             self._items[key] = item
         else:
             # Update existing row and apply tag
-            self.tree.item(item, values=(name, ip, status, ts, str(loss or ""), str(rtt or "")),
+            self.tree.item(item, values=(name, ip, ae_title, port, status, echo_status, ts, str(loss or ""), str(rtt or "")),
                            tags=(tag,))
-        self.log_line(f"{name} ({ip}) -> {status}  loss={loss} rtt={rtt}")
+        self.log_line(f"{name} ({ip}) -> {status}  echo_status={echo_status} loss={loss} rtt={rtt}")
 
     # Función para iniciar/detener el monitor automático, que ejecuta pings a intervalos regulares en un hilo separado
     def toggle_monitor(self):

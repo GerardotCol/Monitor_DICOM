@@ -4,14 +4,19 @@ import csv                      # read/write CSV files
 import subprocess               # run external 'ping' command and capture output
 import datetime                 # timestamps for results
 import re                       # regular expressions to parse ping output
+from pynetdicom import AE 
 
 def load_hosts_from_csv(path=None):
     """
-    Load a mapping of friendly name -> IP/host from a CSV file.
-    If path is None it looks for 'hosts.csv' next to this script.
-    Supports either a CSV with headers (name,ip) or a simple two-column CSV.
-    Returns a dict: { "friendly-name": "ip_or_host", ... }
+    
+    Carga una asignación de nombre descriptivo a IP/host con AE_title y puerto opcionales desde CSV.
+    Si la ruta es None, busca 'hosts.csv' junto a este script.
+    Admite archivos CSV con encabezados (nombre, IP, ae_title, puerto) o archivos CSV simples.
+    
+    Devuelve un diccionario: { "nombre-descriptivo": {"ip": "x.x.x.x", "ae_title": "...", "port": "..."}, ... }
     """
+
+    # Si no se proporciona una ruta, busca 'hosts.csv' junto a este script
     if path is None:
         try:
             base = os.path.dirname(__file__)   # directory of this script
@@ -23,11 +28,13 @@ def load_hosts_from_csv(path=None):
     if not os.path.exists(path):
         print(f"CSV not found at {path}, using default hosts.")
         return {
-            "local-server": "10.2.10.35",
-            "router": "192.168.1.1",
-            "google-dns": "8.8.8.8"
+            "local-server": {"ip": "10.2.10.35", "ae_title": "", "port": ""},
+            "router": {"ip": "192.168.1.1", "ae_title": "", "port": ""},
+            "google-dns": {"ip": "8.8.8.8", "ae_title": "", "port": ""}
         }
 
+
+    # Initialize an empty dict to hold the hosts
     hosts = {}
     # Open the CSV and try using csv.DictReader (handles header rows)
     with open(path, newline='', encoding='utf-8') as f:
@@ -37,30 +44,52 @@ def load_hosts_from_csv(path=None):
             for row in reader:
                 ip = row.get('ip') or row.get('host')  # accept either 'ip' or 'host' header
                 name = row.get('name') or ip
+                ae_title = row.get('ae_title', '').strip()
+                port = row.get('port', '').strip()
                 if ip:
-                    hosts[name.strip()] = ip.strip()
+                    hosts[name.strip()] = {
+                        "ip": ip.strip(),
+                        "ae_title": ae_title,
+                        "port": port
+                    }
         else:
-            # Fallback: treat file as plain two-column CSV (name, ip)
+            # Fallback: treat file as plain multi-column CSV (name, ip, ae_title, port)
             f.seek(0)
             simple = csv.reader(f)
             for row in simple:
                 if len(row) >= 2:
-                    hosts[row[0].strip()] = row[1].strip()
+                    name = row[0].strip()
+                    ip = row[1].strip()
+                    ae_title = row[2].strip() if len(row) >= 3 else ""
+                    port = row[3].strip() if len(row) >= 4 else ""
+                    hosts[name] = {
+                        "ip": ip,
+                        "ae_title": ae_title,
+                        "port": port
+                    }
     return hosts
 
-def ping_host_capture(target_host, count=4, timeout=None):
+def ping_host_capture(target_host, count=4, timeout=None, ae_title=None, port=None):
     """
     Run the system 'ping' command and parse its output.
+    Optionally run DICOM echo if ae_title and port are provided.
     Returns a dict with timestamp, host, returncode and (when available)
     parsed packet and rtt statistics.
 
     - target_host: IP or hostname to ping
     - count: number of echo requests to send (mapped to -n on Windows, -c on Unix)
     - timeout: subprocess timeout in seconds (optional)
+    - ae_title: AE Title for DICOM echo (optional)
+    - port: Port for DICOM echo (optional)
     """
     sysname = platform.system().lower()
+
+    # Determine the correct ping flag for count based on OS
     param = '-n' if sysname == 'windows' else '-c'     # correct ping flag per OS
+    # Build the ping command arguments
     args = ["ping", param, str(count), target_host]
+    # On Windows, you might want to add '-w' for timeout in milliseconds, but it applies per ping, not overall.
+
     try:
         # Run ping and capture stdout. text=True returns string output.
         completed = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
@@ -125,6 +154,18 @@ def ping_host_capture(target_host, count=4, timeout=None):
             result["rtt_avg_ms"] = float(m_rtt.group(2))
             result["rtt_max_ms"] = float(m_rtt.group(3))
 
+    # If ping is successful and DICOM parameters are provided, try DICOM echo
+    if rc == 0 and ae_title and port:
+        try:
+            dicom_result = dicom_echo(target_host, int(port), ae_title)
+            result["dicom_echo_status"] = dicom_result.get("status", "UNKNOWN")
+            result["dicom_echo_message"] = dicom_result.get("message", "")
+        except Exception as e:
+            result["dicom_echo_status"] = "ERROR"
+            result["dicom_echo_message"] = str(e)
+
+    # Include the raw output in the result for reference 
+    # (optional, can be large)
     return result
 
 def append_result_to_csv(result, path=None):
@@ -142,7 +183,7 @@ def append_result_to_csv(result, path=None):
     # Columns we will write to the CSV file
     fieldnames = [
         "timestamp","host","packets_sent","packets_received","packet_loss_percent",
-        "rtt_min_ms","rtt_avg_ms","rtt_max_ms","returncode","raw_output"
+        "rtt_min_ms","rtt_avg_ms","rtt_max_ms","returncode","dicom_echo_status","dicom_echo_message","raw_output"
     ]
 
     write_header = not os.path.exists(path)
@@ -159,14 +200,61 @@ def append_result_to_csv(result, path=None):
         writer.writerow(row)
 
 
+def dicom_echo(ip, port, ae_title):
+    """
+    Send a DICOM C-ECHO request to verify connectivity with a DICOM server.
+    
+    - ip: IP address of the DICOM server
+    - port: Port number of the DICOM server
+    - ae_title: AE Title of the DICOM server
+    
+    Returns a dict with status and message.
+    """
+    try:
+        # Crear una entidad de aplicación (AE) para el cliente
+        ae = AE()
+        
+        # Agregar el contexto soportado para verificación (C-ECHO)
+        ae.add_requested_context("1.2.840.10008.1.1")
+        
+        # Intentar asociarse con el servidor DICOM
+        assoc = ae.associate(ip, port, ae_title=ae_title)
+        
+        if assoc.is_established:
+            # Enviar la solicitud C-ECHO
+            status = assoc.send_c_echo()
+            
+            # Liberar la asociación
+            assoc.release()
+            
+            # Retornar resultado exitoso
+            echo_status = "OK" if status.Status == 0 else "FAILED"
+            message = f"DICOM Echo - Status: {status.Status}"
+            print(f"{ae_title}: {message}")
+            return {"status": echo_status, "message": message}
+        else:
+            error_msg = f"DICOM connection failed for {ae_title}"
+            print(error_msg)
+            return {"status": "FAILED", "message": error_msg}
+    except Exception as e:
+        error_msg = f"DICOM echo error: {str(e)}"
+        print(error_msg)
+        return {"status": "ERROR", "message": error_msg}
+
+# Llamar a la función con los parámetros especificados
+
+
 #determina si se ejecuta como script principal y no como módulo importado, entonces ejecuta el bloque de código siguiente
 if __name__ == "__main__":
     
     # Determine the hosts CSV next to this script and load hosts
     csv_path = os.path.join(os.path.dirname(__file__), "hosts.csv")
     # llama a la función de carga de hosts, que devuelve un dict de nombre amigable -> host/IP
+    
+    
     hosts = load_hosts_from_csv(csv_path)
 
+    
     # Where results will be written
     results_file = os.path.join(os.path.dirname(__file__), "ping_results.csv")
 
