@@ -25,3 +25,5 @@ def dicom_echo(ip, port, ae_title):
         print(ae_title, "Fallo en la asociación")
 
 # Llamar a la función con los parámetros especificados
+
+dicom_echo("10.2.1.35", 2104, "hgz11FIR")
