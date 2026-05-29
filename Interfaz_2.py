@@ -1,3 +1,4 @@
+import asyncio
 import os
 import threading
 import time
@@ -25,6 +26,15 @@ except Exception as e:
     IMPORT_ERROR_ECHO = e
 else:
     IMPORT_ERROR_ECHO = None
+
+# Try to import notification helper from send_mail.py
+try:
+    from send_mail import send_notification
+except Exception as e:
+    send_notification = None
+    IMPORT_ERROR_MAIL = e
+else:
+    IMPORT_ERROR_MAIL = None
 
 DEFAULT_HOSTS = os.path.join(os.path.dirname(__file__), "hosts.csv")
 DEFAULT_RESULTS = os.path.join(os.path.dirname(__file__), "ping_results.csv")
@@ -227,17 +237,21 @@ class StatusGUI(tk.Tk):
         # Get previous status to detect changes
         prev_status = self._host_status.get(key)
         self._host_status[key] = status
-        
+
         # Guardar en historial de conexiones
         self._connection_history[key].append(status)
-        
-        # Send notification if status changed to DOWN
-        # if status == "DOWN" and prev_status != "DOWN":
-        #     notification.notify(
-        #         title="Host DOWN - Monitor de hosts",
-        #         message=f"{name} ({ip}) is DOWN",
-        #         timeout=10
-        #     )
+
+        # Send email only when the state really changes from UP to DOWN or DOWN to UP.
+        if (
+            prev_status in ("UP", "DOWN")
+            and status in ("UP", "DOWN")
+            and prev_status != status
+            and send_notification is not None
+        ):
+            threading.Thread(
+                target=lambda: self._send_change_notification(name, ip, status),
+                daemon=True,
+            ).start()
         
         if not item:
             # New host — insert with tag (for colored status)
@@ -250,6 +264,12 @@ class StatusGUI(tk.Tk):
             self.tree.item(item, values=(name, ip, ae_title, port, status, echo_status, ts, str(loss or ""), str(rtt or "")),
                            tags=(tag,))
         self.log_line(f"{name} ({ip}) -> {status}  echo_status={echo_status} loss={loss} rtt={rtt}")
+
+    def _send_change_notification(self, name, ip, status):
+        try:
+            asyncio.run(send_notification(name, status, ip))
+        except Exception as exc:
+            self.log_line(f"Error enviando notificación por email: {exc}")
 
     # Función para iniciar/detener el monitor automático, que ejecuta pings a intervalos regulares en un hilo separado
     def toggle_monitor(self):
