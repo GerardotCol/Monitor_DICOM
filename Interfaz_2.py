@@ -40,6 +40,8 @@ DEFAULT_HOSTS = os.path.join(os.path.dirname(__file__), "hosts.csv")
 DEFAULT_RESULTS = os.path.join(os.path.dirname(__file__), "ping_results.csv")
 
 class StatusGUI(tk.Tk):
+
+    # Función de inicialización de la clase StatusGUI, que configura la ventana principal, los controles, el treeview para mostrar hosts y estados, y el área de log. También carga los hosts desde el CSV al iniciar.
     def __init__(self):
         super().__init__()
         self.title("Monitor de hosts - Un_ping")
@@ -47,7 +49,7 @@ class StatusGUI(tk.Tk):
         self.hosts_csv = DEFAULT_HOSTS
         self.results_csv = DEFAULT_RESULTS
         self._stop = threading.Event()
-        self._monitoring = False
+        self._monitoring = False # flag para controlar el estado del monitor automático
         self._items = {}  # map (name,ip) -> tree item id
         self._host_status = {}  # map (name,ip) -> last status for change detection
         self._host_data = {}  # map (name,ip) -> {"ae_title": ..., "port": ...}
@@ -127,9 +129,11 @@ class StatusGUI(tk.Tk):
             self.log_line("Función load_hosts_from_csv no disponible.")
             return
         try:
+            # Cargar hosts desde CSV usando la función importada. Se espera un diccionario con clave el nombre del host y valor otro diccionario con campos "ip", "ae_title" y "port".
             hosts = load_hosts_from_csv(self.hosts_csv)
         except Exception as e:
             messagebox.showerror("Error", f"No se pudo cargar hosts:\n{e}")
+            
             hosts = {}
         self.tree.delete(*self.tree.get_children())
         self._items.clear()
@@ -139,6 +143,8 @@ class StatusGUI(tk.Tk):
             ae_title = host_data["ae_title"]
             port = host_data["port"]
             item = self.tree.insert("", "end", values=(name, ip, ae_title, port, "—", "", "—", "", ""))
+            
+            # Guardar referencia del item y datos DICOM para uso posterior
             self._items[(name, ip)] = item
             self._host_data[(name, ip)] = {"ae_title": ae_title, "port": port}
         self.log_line(f"Hosts cargados: {len(self._items)}")
@@ -265,6 +271,7 @@ class StatusGUI(tk.Tk):
                            tags=(tag,))
         self.log_line(f"{name} ({ip}) -> {status}  echo_status={echo_status} loss={loss} rtt={rtt}")
 
+    # Función para enviar notificación por email cuando un host cambia de estado, ejecutada en un hilo separado para no bloquear la interfaz. Usa la función send_notification importada, y maneja excepciones para evitar que errores en el envío afecten al monitor.
     def _send_change_notification(self, name, ip, status):
         try:
             asyncio.run(send_notification(name, status, ip))

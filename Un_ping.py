@@ -38,9 +38,11 @@ def load_hosts_from_csv(path=None):
     hosts = {}
     # Open the CSV and try using csv.DictReader (handles header rows)
     with open(path, newline='', encoding='utf-8') as f:
+        # First try to read with DictReader to see if headers are present
         reader = csv.DictReader(f)
         # If headers include 'name' and ('ip' or 'host'), use those fields
         if reader.fieldnames and ('name' in reader.fieldnames and ('ip' in reader.fieldnames or 'host' in reader.fieldnames)):
+            # Read each row as a dict and extract fields, allowing for either 'ip' or 'host' as the IP field, and optional 'ae_title' and 'port'
             for row in reader:
                 ip = row.get('ip') or row.get('host')  # accept either 'ip' or 'host' header
                 name = row.get('name') or ip
